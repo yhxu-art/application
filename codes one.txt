@@ -1,0 +1,146 @@
+import os
+import arxiv
+from langchain.llms.base import LLM
+from langchain.prompts import PromptTemplate
+from langchain.chains import LLMChain, SequentialChain
+from typing import Optional, List, Mapping, Any
+
+# ===================== 1. 配置豆包大模型（基于火山引擎API） =====================
+class DoubaoLLM(LLM):
+    api_key: str
+    model: str = "ep-20241205xxxxxx"  # 替换为你的豆包模型ID
+    temperature: float = 0.7
+
+    @property
+    def _llm_type(self) -> str:
+        return "doubao"
+
+    def _call(
+        self,
+        prompt: str,
+        stop: Optional[List[str]] = None,
+        run_manager: Optional[Any] = None,
+        **kwargs: Any,
+    ) -> str:
+        from volcengine.ark import Ark
+        client = Ark(api_key=self.api_key)
+        response = client.chat.completions.create(
+            model=self.model,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=self.temperature,
+            max_tokens=4000
+        )
+        return response.choices[0].message.content
+
+    @property
+    def _identifying_params(self) -> Mapping[str, Any]:
+        return {"model": self.model}
+
+# 初始化模型（替换为你的API_KEY和模型ID）
+os.environ["DOUBAO_API_KEY"] = "YOUR_DOUBAO_API_KEY"
+llm = DoubaoLLM(api_key=os.environ["DOUBAO_API_KEY"])
+
+
+# ===================== 2. 文献检索与解析Agent（基于ArXiv公开API） =====================
+def search_arxiv_papers(query: str, max_results: int = 5) -> List[dict]:
+    """检索ArXiv文献并返回标题、摘要、链接"""
+    search = arxiv.Search(
+        query=query,
+        max_results=max_results,
+        sort_by=arxiv.SortCriterion.SubmittedDate
+    )
+    papers = []
+    for result in search.results():
+        papers.append({
+            "title": result.title,
+            "abstract": result.summary,
+            "url": result.entry_id,
+            "authors": [str(auth) for auth in result.authors]
+        })
+    return papers
+
+# 文献解析Prompt
+parse_prompt = PromptTemplate(
+    input_variables=["papers"],
+    template="""你是文献解析专家。请基于以下文献摘要，提炼每篇文献的：
+1. 核心研究问题
+2. 关键研究方法
+3. 主要创新点
+4. 研究局限性
+
+文献列表：
+{papers}
+
+请以结构化格式输出。"""
+)
+parse_chain = LLMChain(llm=llm, prompt=parse_prompt, output_key="parsed_papers")
+
+
+# ===================== 3. 研究创新点挖掘Agent =====================
+innovation_prompt = PromptTemplate(
+    input_variables=["parsed_papers", "research_topic"],
+    template="""你是科研创新专家。研究方向为：{research_topic}
+请基于以下文献解析结果，分析：
+1. 现有研究的共同空白点
+2. 3个可行的创新研究方向（需结合文献局限性）
+3. 每个创新方向的研究价值
+
+文献解析：
+{parsed_papers}
+
+请以结构化格式输出。"""
+)
+innovation_chain = LLMChain(llm=llm, prompt=innovation_prompt, output_key="innovation_points")
+
+
+# ===================== 4. 实验方案设计Agent =====================
+experiment_prompt = PromptTemplate(
+    input_variables=["innovation_points", "research_topic"],
+    template="""你是实验设计专家。研究方向为：{research_topic}
+请从以下创新方向中选择1个，设计完整实验方案：
+1. 实验目的与假设
+2. 实验分组与变量控制
+3. 核心检测指标与方法
+4. 数据处理与统计方法
+5. 潜在风险与规避方案
+
+创新方向：
+{innovation_points}
+
+请以结构化格式输出。"""
+)
+experiment_chain = LLMChain(llm=llm, prompt=experiment_prompt, output_key="experiment_plan")
+
+
+# ===================== 5. 多Agent串联（完整流程） =====================
+def research_assistant_workflow(research_topic: str):
+    # Step 1: 检索文献
+    print(f"正在检索文献：{research_topic}...")
+    papers = search_arxiv_papers(research_topic, max_results=5)
+    papers_str = "\n\n".join([f"标题：{p['title']}\n摘要：{p['abstract']}" for p in papers])
+
+    # Step 2: 串联所有Agent
+    overall_chain = SequentialChain(
+        chains=[parse_chain, innovation_chain, experiment_chain],
+        input_variables=["papers", "research_topic"],
+        output_variables=["parsed_papers", "innovation_points", "experiment_plan"],
+        verbose=True
+    )
+    result = overall_chain({"papers": papers_str, "research_topic": research_topic})
+
+    # 输出结果
+    print("\n" + "="*50 + " 文献解析结果 " + "="*50)
+    print(result["parsed_papers"])
+    print("\n" + "="*50 + " 创新点挖掘结果 " + "="*50)
+    print(result["innovation_points"])
+    print("\n" + "="*50 + " 实验方案设计 " + "="*50)
+    print(result["experiment_plan"])
+
+    return result
+
+
+# ===================== 运行测试（以生态学为例） =====================
+if __name__ == "__main__":
+    # 替换为你的研究方向（如"斑马鱼生态毒理学"、"植物DNA甲基化"）
+    topic = "斑马鱼生态毒理学 农药暴露"
+    final_result = research_assistant_workflow(topic)
